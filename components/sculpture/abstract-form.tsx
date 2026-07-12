@@ -3,7 +3,6 @@
 import { useMemo, useRef, useEffect } from "react";
 import * as THREE from "three";
 import { useFrame } from "@react-three/fiber";
-import { Environment } from "@react-three/drei";
 import { useFragmentStore } from "@/lib/store/fragments";
 import { createBaseSculptGeometry } from "@/lib/sculpt/slice";
 import { createIridescentMaterial, cloneMaterialUniforms } from "@/lib/sculpt/shaders";
@@ -35,6 +34,7 @@ function FragmentPiece({
   const vortex = useFragmentStore((s) => s.vortex);
   const ripple = useFragmentStore((s) => s.ripple);
   const sliceFlash = useFragmentStore((s) => s.sliceFlash);
+  const sliceLine = useFragmentStore((s) => s.sliceLine);
 
   useFrame(({ clock }) => {
     if (!meshRef.current || !fragment) return;
@@ -45,12 +45,14 @@ function FragmentPiece({
     const t = clock.getElapsedTime();
     material.uniforms.uTime.value = t;
     material.uniforms.uVortexCenter.value.set(vortex.center.x, vortex.center.y, 0);
-    material.uniforms.uVortexAngle.value = vortex.angle;
+    material.uniforms.uVortexAngle.value = vortex.angle + vortex.accumulatedAngle;
     material.uniforms.uVortexStrength.value = vortex.active ? vortex.strength : 0;
     material.uniforms.uShockwaveOrigin.value.copy(recall.shockwaveOrigin);
 
     if (recall.phase === "recalling") {
-      material.uniforms.uRecallWave.value = recall.shockwaveStrength * (1 - recallProgress(useFragmentStore.getState().fragments));
+      const progress = recallProgress(useFragmentStore.getState().fragments);
+      material.uniforms.uRecallWave.value =
+        recall.shockwaveStrength * (1 - progress) * 0.85 + Math.sin(t * 18) * 0.05;
     } else {
       material.uniforms.uRecallWave.value = 0;
     }
@@ -58,7 +60,11 @@ function FragmentPiece({
     if (ripple) {
       material.uniforms.uRippleCenter.value.set(ripple.x, ripple.y);
       material.uniforms.uRippleTime.value = ripple.startTime / 1000;
-      material.uniforms.uRippleStrength.value = rippleStrengthAt(performance.now(), ripple.startTime, ripple.strength);
+      material.uniforms.uRippleStrength.value = rippleStrengthAt(
+        performance.now(),
+        ripple.startTime,
+        ripple.strength,
+      );
       if (isRippleComplete(performance.now(), ripple.startTime)) {
         useFragmentStore.getState().clearRipple();
         if (useFragmentStore.getState().phase === "rippling") {
@@ -72,11 +78,16 @@ function FragmentPiece({
     if (sliceFlash > 0) {
       material.uniforms.uSliceFlash.value = sliceFlash / 1000;
     }
+
+    if (sliceLine) {
+      material.uniforms.uSliceLine.value.copy(sliceLine.normal);
+      material.uniforms.uSliceLineStrength.value = sliceLine.strength;
+    } else {
+      material.uniforms.uSliceLineStrength.value = 0;
+    }
   });
 
-  return (
-    <mesh ref={meshRef} geometry={geometry} material={material} castShadow receiveShadow />
-  );
+  return <mesh ref={meshRef} geometry={geometry} material={material} />;
 }
 
 export function AbstractForm({ fragments, onMaterialsReady }: AbstractFormProps) {
@@ -95,10 +106,10 @@ export function AbstractForm({ fragments, onMaterialsReady }: AbstractFormProps)
 
   return (
     <group>
-      <Environment preset="city" environmentIntensity={0.35} />
-      <ambientLight intensity={0.08} />
-      <directionalLight position={[4, 6, 3]} intensity={0.55} color="#c8d4ff" />
-      <pointLight position={[-3, -2, 4]} intensity={0.35} color="#ff6ec7" />
+      <ambientLight intensity={0.04} />
+      <directionalLight position={[5, 7, 4]} intensity={0.42} color="#b8c8ff" />
+      <pointLight position={[-4, -1, 5]} intensity={0.28} color="#ff5ec8" />
+      <pointLight position={[3, -3, -2]} intensity={0.18} color="#40e0d0" />
 
       {fragments.map((f) => {
         const mat = materials.get(f.id);

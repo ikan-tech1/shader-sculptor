@@ -6,14 +6,16 @@ export type RippleUniforms = {
   uRippleStrength: { value: number };
 };
 
-export const RIPPLE_DURATION_MS = 1400;
-export const RIPPLE_MAX_RADIUS = 1.35;
+export const RIPPLE_DURATION_MS = 1600;
+export const RIPPLE_MAX_RADIUS = 1.45;
 
 export function rippleStrengthAt(timeMs: number, startTime: number, strength: number): number {
   const elapsed = (timeMs - startTime) / 1000;
   if (elapsed < 0 || elapsed > RIPPLE_DURATION_MS / 1000) return 0;
   const t = elapsed / (RIPPLE_DURATION_MS / 1000);
-  return strength * (1 - t) * Math.sin(t * Math.PI);
+  const envelope = (1 - t) * Math.sin(t * Math.PI);
+  const pulse = 0.85 + 0.15 * Math.sin(t * Math.PI * 4);
+  return strength * envelope * pulse;
 }
 
 export function rippleRadiusAt(timeMs: number, startTime: number): number {
@@ -31,8 +33,8 @@ export function chromaticOffset(
   rippleRadius: number,
   strength: number,
 ): number {
-  const edge = Math.exp(-Math.abs(dist - rippleRadius) * 6);
-  return edge * strength * 0.025;
+  const edge = Math.exp(-Math.abs(dist - rippleRadius) * 7);
+  return edge * strength * 0.035;
 }
 
 export function createRippleUniforms(): RippleUniforms {

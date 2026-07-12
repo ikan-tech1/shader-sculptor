@@ -13,8 +13,8 @@ export type SlicePlane = {
   speed: number;
 };
 
-const SWIPE_VELOCITY_THRESHOLD = 1.8;
-const SWIPE_MIN_DISTANCE = 0.06;
+const SWIPE_VELOCITY_THRESHOLD = 1.55;
+const SWIPE_MIN_DISTANCE = 0.05;
 
 export function computeSwipeVelocity(samples: SwipeSample[]): number {
   if (samples.length < 2) return 0;
@@ -41,7 +41,7 @@ export function detectFastSwipe(samples: SwipeSample[]): SlicePlane | null {
   if (velocity < SWIPE_VELOCITY_THRESHOLD) return null;
 
   const swipeDir = new THREE.Vector2(dx, dy).normalize();
-  const normal = new THREE.Vector3(-swipeDir.y, swipeDir.x, 0.35).normalize();
+  const normal = new THREE.Vector3(-swipeDir.y, swipeDir.x, 0.28 + velocity * 0.04).normalize();
   const midX = (first.x + last.x) * 0.5;
   const midY = (first.y + last.y) * 0.5;
   const point = new THREE.Vector3((midX - 0.5) * 3.2, (0.5 - midY) * 3.2, 0);
@@ -122,10 +122,10 @@ export function splitGeometryByPlane(
       side = plane.distanceToPoint(new THREE.Vector3(cx, cy, cz)) >= 0 ? "A" : "B";
     }
 
-    const bucket = side === "A" ? sideA : sideB;
     const a = addVertex(side, i0);
     const b = addVertex(side, i1);
     const c = addVertex(side, i2);
+    const bucket = side === "A" ? sideA : sideB;
     bucket.indices.push(a, b, c);
   }
 
@@ -150,9 +150,28 @@ export function applySliceImpulse(
   speed: number,
 ): THREE.Vector3 {
   const sign = side === "A" ? 1 : -1;
-  const impulse = plane.normal.clone().multiplyScalar(sign * Math.min(speed * 0.08, 0.65));
-  impulse.add(new THREE.Vector3(plane.swipeDirection.x * 0.15, -plane.swipeDirection.y * 0.15, 0.1));
+  const impulse = plane.normal.clone().multiplyScalar(sign * Math.min(speed * 0.12, 0.85));
+  impulse.add(
+    new THREE.Vector3(
+      plane.swipeDirection.x * 0.22,
+      -plane.swipeDirection.y * 0.22,
+      0.14 + speed * 0.02,
+    ),
+  );
   return impulse;
+}
+
+export function applySliceSpin(
+  side: "A" | "B",
+  plane: SlicePlane,
+  speed: number,
+): THREE.Vector3 {
+  const sign = side === "A" ? 1 : -1;
+  return new THREE.Vector3(
+    sign * plane.swipeDirection.y * speed * 0.35,
+    sign * plane.swipeDirection.x * speed * 0.55,
+    sign * speed * 0.28,
+  );
 }
 
 export function createSlicePlaneFromGesture(plane: SlicePlane): THREE.Plane {
@@ -160,7 +179,31 @@ export function createSlicePlaneFromGesture(plane: SlicePlane): THREE.Plane {
 }
 
 export function createBaseSculptGeometry(): THREE.BufferGeometry {
-  const geometry = new THREE.IcosahedronGeometry(1.35, 4);
-  geometry.computeVertexNormals();
-  return geometry;
+  const ico = new THREE.IcosahedronGeometry(1.15, 5);
+  const pos = ico.getAttribute("position") as THREE.BufferAttribute;
+  const v = new THREE.Vector3();
+
+  for (let i = 0; i < pos.count; i++) {
+    v.fromBufferAttribute(pos, i);
+    const r = Math.max(v.length(), 0.001);
+    const theta = Math.atan2(v.y, v.x);
+    const phi = Math.acos(THREE.MathUtils.clamp(v.z / r, -1, 1));
+
+    const knot = 0.22 * Math.sin(3 * theta + 2 * phi);
+    const ring =
+      0.28 *
+      Math.exp(-Math.pow((Math.hypot(v.x, v.z) - 0.72) / 0.18, 2)) *
+      (0.6 + 0.4 * Math.sin(phi * 4));
+    const ribbon = 0.14 * Math.sin(phi * 6 + theta * 3 + Math.sin(theta * 2) * 0.5);
+    const sphere = 0.18 * Math.exp(-Math.pow((v.length() - 0.35) / 0.22, 2));
+    const cloth = 0.06 * Math.sin(theta * 8 + phi * 5);
+
+    const scale = 1.0 + knot + ring + ribbon + sphere + cloth;
+    v.normalize().multiplyScalar(scale);
+    pos.setXYZ(i, v.x, v.y, v.z);
+  }
+
+  ico.computeVertexNormals();
+  ico.computeBoundingSphere();
+  return ico;
 }

@@ -25,6 +25,7 @@ export type VortexState = {
   center: THREE.Vector2;
   angle: number;
   strength: number;
+  accumulatedAngle: number;
 };
 
 export type RecallState = {
@@ -32,6 +33,12 @@ export type RecallState = {
   startTime: number;
   shockwaveOrigin: THREE.Vector3;
   shockwaveStrength: number;
+};
+
+export type SliceLineState = {
+  normal: THREE.Vector3;
+  startTime: number;
+  strength: number;
 };
 
 export type SculptPhase = "pristine" | "sliced" | "vortexed" | "rippling" | "recalling";
@@ -44,6 +51,7 @@ type FragmentStore = {
   vortex: VortexState;
   recall: RecallState;
   sliceFlash: number;
+  sliceLine: SliceLineState | null;
 
   setPhase: (phase: SculptPhase) => void;
   setFragments: (fragments: FragmentTransform[]) => void;
@@ -55,7 +63,8 @@ type FragmentStore = {
   resetVortex: () => void;
   startRecall: (origin: THREE.Vector3) => void;
   setRecallPhase: (phase: RecallState["phase"]) => void;
-  triggerSliceFlash: () => void;
+  triggerSliceFlash: (normal: THREE.Vector3) => void;
+  tickSliceLine: () => void;
   reset: () => void;
 };
 
@@ -64,6 +73,7 @@ const defaultVortex = (): VortexState => ({
   center: new THREE.Vector2(0.5, 0.5),
   angle: 0,
   strength: 0,
+  accumulatedAngle: 0,
 });
 
 const defaultRecall = (): RecallState => ({
@@ -81,6 +91,7 @@ export const useFragmentStore = create<FragmentStore>((set, get) => ({
   vortex: defaultVortex(),
   recall: defaultRecall(),
   sliceFlash: 0,
+  sliceLine: null,
 
   setPhase: (phase) => set({ phase }),
 
@@ -106,17 +117,23 @@ export const useFragmentStore = create<FragmentStore>((set, get) => ({
 
   triggerRipple: (x, y) =>
     set({
-      ripple: { x, y, startTime: performance.now(), strength: 1 },
+      ripple: { x, y, startTime: performance.now(), strength: 1.15 },
       phase: "rippling",
     }),
 
   clearRipple: () => set({ ripple: null }),
 
   setVortex: (patch) =>
-    set((state) => ({
-      vortex: { ...state.vortex, ...patch },
-      phase: patch.active ? "vortexed" : state.phase,
-    })),
+    set((state) => {
+      const next = { ...state.vortex, ...patch };
+      if (patch.active && patch.angle !== undefined) {
+        next.accumulatedAngle = state.vortex.accumulatedAngle + (patch.angle - state.vortex.angle) * 0.15;
+      }
+      return {
+        vortex: next,
+        phase: patch.active ? "vortexed" : state.phase,
+      };
+    }),
 
   resetVortex: () => set({ vortex: defaultVortex() }),
 
@@ -126,7 +143,7 @@ export const useFragmentStore = create<FragmentStore>((set, get) => ({
         phase: "recalling",
         startTime: performance.now(),
         shockwaveOrigin: origin.clone(),
-        shockwaveStrength: 1.2,
+        shockwaveStrength: 1.65,
       },
       phase: "recalling",
     }),
@@ -137,7 +154,31 @@ export const useFragmentStore = create<FragmentStore>((set, get) => ({
       phase: phase === "complete" ? "pristine" : state.phase,
     })),
 
-  triggerSliceFlash: () => set({ sliceFlash: performance.now() }),
+  triggerSliceFlash: (normal) =>
+    set({
+      sliceFlash: performance.now(),
+      sliceLine: {
+        normal: normal.clone().normalize(),
+        startTime: performance.now(),
+        strength: 1,
+      },
+    }),
+
+  tickSliceLine: () => {
+    const line = get().sliceLine;
+    if (!line) return;
+    const elapsed = (performance.now() - line.startTime) / 1000;
+    if (elapsed > 0.85) {
+      set({ sliceLine: null });
+      return;
+    }
+    set({
+      sliceLine: {
+        ...line,
+        strength: Math.exp(-elapsed * 3.5),
+      },
+    });
+  },
 
   reset: () =>
     set({
@@ -148,6 +189,7 @@ export const useFragmentStore = create<FragmentStore>((set, get) => ({
       vortex: defaultVortex(),
       recall: defaultRecall(),
       sliceFlash: 0,
+      sliceLine: null,
     }),
 }));
 
@@ -155,12 +197,14 @@ export function cloneFragmentTransform(
   id: string,
   position: THREE.Vector3,
   rotation: THREE.Euler,
+  originalPosition?: THREE.Vector3,
 ): FragmentTransform {
+  const origin = originalPosition ?? position;
   return {
     id,
     position: position.clone(),
     rotation: rotation.clone(),
-    originalPosition: position.clone(),
+    originalPosition: origin.clone(),
     originalRotation: rotation.clone(),
     velocity: new THREE.Vector3(),
     angularVelocity: new THREE.Vector3(),

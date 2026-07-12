@@ -3,9 +3,8 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
-import { EffectComposer, Bloom, ChromaticAberration } from "@react-three/postprocessing";
+import { EffectComposer, Bloom, ChromaticAberration, Vignette } from "@react-three/postprocessing";
 import { BlendFunction } from "postprocessing";
-import { AnimatePresence, motion } from "framer-motion";
 import { AbstractForm, createMonolithicFragment, type FragmentMesh } from "./abstract-form";
 import { useFragmentStore, cloneFragmentTransform } from "@/lib/store/fragments";
 import {
@@ -18,15 +17,16 @@ import {
   splitGeometryByPlane,
   createSlicePlaneFromGesture,
   applySliceImpulse,
+  applySliceSpin,
   type SwipeSample,
 } from "@/lib/sculpt/slice";
 import { computeVortexStrength } from "@/lib/sculpt/vortex";
-import { stepRecallSpring, isRecallComplete } from "@/lib/sculpt/recall";
+import { stepRecallSpring, stepFragmentDrift, isRecallComplete } from "@/lib/sculpt/recall";
 import { rippleStrengthAt } from "@/lib/sculpt/ripple";
 
 const MAX_FRAGMENTS = 8;
 const TAP_MAX_DURATION = 280;
-const TAP_MAX_MOVE = 0.02;
+const TAP_MAX_MOVE = 0.022;
 
 type ActivePointer = {
   id: number;
@@ -40,30 +40,39 @@ type ActivePointer = {
 function PostEffects({ profile }: { profile: PerformanceProfile }) {
   const ripple = useFragmentStore((s) => s.ripple);
   const recall = useFragmentStore((s) => s.recall);
+  const sliceLine = useFragmentStore((s) => s.sliceLine);
   const chromaOffset = useMemo(() => {
     if (ripple) {
       const s = rippleStrengthAt(performance.now(), ripple.startTime, ripple.strength);
-      return new THREE.Vector2(s * 0.004, s * 0.003);
+      return new THREE.Vector2(s * 0.006, s * 0.0045);
     }
     if (recall.phase === "recalling") {
-      return new THREE.Vector2(0.0015, 0.001);
+      return new THREE.Vector2(0.0025, 0.0018);
     }
-    return new THREE.Vector2(0.0004, 0.0003);
-  }, [ripple, recall.phase]);
+    if (sliceLine) {
+      return new THREE.Vector2(sliceLine.strength * 0.003, sliceLine.strength * 0.002);
+    }
+    return new THREE.Vector2(0.0005, 0.00035);
+  }, [ripple, recall.phase, sliceLine]);
 
   return (
     <EffectComposer multisampling={profile.tier === "mobile" ? 0 : 4}>
       <Bloom
-        intensity={profile.enableBloom ? 0.45 : 0}
-        luminanceThreshold={0.35}
-        luminanceSmoothing={0.9}
+        intensity={profile.enableBloom ? 0.72 : 0}
+        luminanceThreshold={0.28}
+        luminanceSmoothing={0.85}
         mipmapBlur
       />
       <ChromaticAberration
         blendFunction={BlendFunction.NORMAL}
         offset={profile.postPassCount >= 2 ? chromaOffset : new THREE.Vector2(0, 0)}
         radialModulation
-        modulationOffset={0.5}
+        modulationOffset={0.45}
+      />
+      <Vignette
+        eskil={false}
+        offset={0.12}
+        darkness={profile.tier === "mobile" ? 0 : 0.85}
       />
     </EffectComposer>
   );
@@ -80,6 +89,7 @@ function SculptureLogic({
   const swipeSamplesRef = useRef<SwipeSample[]>([]);
   const lastPinchAngleRef = useRef<number | null>(null);
   const tapCandidateRef = useRef<ActivePointer | null>(null);
+  const vortexAngleRef = useRef(0);
 
   const {
     fragments: fragmentTransforms,
@@ -93,7 +103,7 @@ function SculptureLogic({
     startRecall,
     setRecallPhase,
     triggerSliceFlash,
-    recall,
+    tickSliceLine,
     vortex,
     sliceCount,
   } = useFragmentStore();
@@ -129,6 +139,8 @@ function SculptureLogic({
       const idB = `${target.id}-b-${sliceCount}`;
       const impulseA = applySliceImpulse("A", planeGesture, planeGesture.speed);
       const impulseB = applySliceImpulse("B", planeGesture, planeGesture.speed);
+      const spinA = applySliceSpin("A", planeGesture, planeGesture.speed);
+      const spinB = applySliceSpin("B", planeGesture, planeGesture.speed);
 
       const newFragments = fragments.filter((f) => f.id !== target.id);
       newFragments.push({ id: idA, geometry: geoA }, { id: idB, geometry: geoB });
@@ -138,15 +150,18 @@ function SculptureLogic({
       const base = fragmentTransforms.find((f) => f.id === target.id);
       const origin = base?.position ?? new THREE.Vector3();
       const rot = base?.rotation ?? new THREE.Euler();
+      const home = base?.originalPosition ?? origin;
 
-      const fragA = cloneFragmentTransform(idA, origin.clone().add(impulseA), rot.clone());
-      const fragB = cloneFragmentTransform(idB, origin.clone().add(impulseB), rot.clone());
-      fragA.velocity.copy(impulseA.multiplyScalar(0.35));
-      fragB.velocity.copy(impulseB.multiplyScalar(0.35));
+      const fragA = cloneFragmentTransform(idA, origin.clone().add(impulseA), rot.clone(), home);
+      const fragB = cloneFragmentTransform(idB, origin.clone().add(impulseB), rot.clone(), home);
+      fragA.velocity.copy(impulseA.multiplyScalar(0.55));
+      fragB.velocity.copy(impulseB.multiplyScalar(0.55));
+      fragA.angularVelocity.copy(spinA);
+      fragB.angularVelocity.copy(spinB);
 
       setFragmentTransforms([...existing, fragA, fragB]);
       incrementSliceCount();
-      triggerSliceFlash();
+      triggerSliceFlash(planeGesture.normal);
       setPhase("sliced");
     },
     [
@@ -161,8 +176,9 @@ function SculptureLogic({
     ],
   );
 
-  useFrame((_, delta) => {
+  useFrame(({ clock }, delta) => {
     const state = useFragmentStore.getState();
+    tickSliceLine();
 
     if (state.recall.phase === "recalling" && state.fragments.length > 0) {
       const next = state.fragments.map((f) => {
@@ -184,6 +200,28 @@ function SculptureLogic({
         resetVortex();
         setPhase("pristine");
       }
+      return;
+    }
+
+    if (
+      state.phase === "sliced" &&
+      state.fragments.length > 1 &&
+      state.recall.phase === "idle"
+    ) {
+      const t = clock.getElapsedTime();
+      const next = state.fragments.map((f) => {
+        const copy = {
+          ...f,
+          position: f.position.clone(),
+          rotation: f.rotation.clone(),
+          velocity: f.velocity.clone(),
+          angularVelocity: f.angularVelocity.clone(),
+          originalPosition: f.originalPosition.clone(),
+          originalRotation: f.originalRotation.clone(),
+        };
+        return stepFragmentDrift(copy, delta, t);
+      });
+      setFragmentTransforms(next);
     }
   });
 
@@ -225,7 +263,7 @@ function SculptureLogic({
 
       if (pointersRef.current.size === 1) {
         swipeSamplesRef.current.push({ x: n.x, y: n.y, time: performance.now() });
-        if (swipeSamplesRef.current.length > 12) swipeSamplesRef.current.shift();
+        if (swipeSamplesRef.current.length > 16) swipeSamplesRef.current.shift();
 
         const tap = tapCandidateRef.current;
         if (tap && Math.hypot(n.x - tap.startX, n.y - tap.startY) > TAP_MAX_MOVE) {
@@ -242,16 +280,18 @@ function SculptureLogic({
 
         if (lastPinchAngleRef.current !== null) {
           const deltaAngle = angle - lastPinchAngleRef.current;
+          vortexAngleRef.current += deltaAngle * 2.2;
           const strength = computeVortexStrength({
             centerX: cx,
             centerY: cy,
             deltaAngle,
             pointerCount: 2,
+            accumulatedAngle: vortexAngleRef.current,
           });
           setVortex({
             active: true,
             center: new THREE.Vector2((cx - 0.5) * 3.2, (0.5 - cy) * 3.2),
-            angle: angle * 2,
+            angle: vortexAngleRef.current,
             strength,
           });
         }
@@ -292,6 +332,7 @@ function SculptureLogic({
         lastPinchAngleRef.current = null;
         if (vortex.active && pointersRef.current.size === 0) {
           resetVortex();
+          vortexAngleRef.current = 0;
           if (phase === "vortexed") {
             startRecall(new THREE.Vector3(0, 0, 0));
           }
@@ -327,11 +368,15 @@ function SculptureLogic({
 
 function RotatingGroup({ children }: { children: React.ReactNode }) {
   const ref = useRef<THREE.Group>(null);
+  const recallPhase = useFragmentStore((s) => s.recall.phase);
+  const vortexActive = useFragmentStore((s) => s.vortex.active);
+
   useFrame(({ clock }) => {
-    if (ref.current) {
-      ref.current.rotation.y = clock.getElapsedTime() * 0.12;
-      ref.current.rotation.x = Math.sin(clock.getElapsedTime() * 0.08) * 0.08;
-    }
+    if (!ref.current) return;
+    const t = clock.getElapsedTime();
+    const drift = recallPhase === "recalling" || vortexActive ? 0.04 : 0.1;
+    ref.current.rotation.y = t * drift;
+    ref.current.rotation.x = Math.sin(t * 0.07) * 0.06;
   });
   return <group ref={ref}>{children}</group>;
 }
@@ -339,13 +384,12 @@ function RotatingGroup({ children }: { children: React.ReactNode }) {
 export function SculptureCanvas() {
   const [profile] = useState(() => getPerformanceProfile(detectPerformanceTier()));
   const [fragments, setFragments] = useState<FragmentMesh[]>(() => createMonolithicFragment());
-  const [started, setStarted] = useState(false);
 
   return (
     <div className="fixed inset-0 bg-black touch-none select-none">
       <Canvas
         dpr={profile.dpr}
-        camera={{ position: [0, 0, 4.8], fov: 42, near: 0.1, far: 100 }}
+        camera={{ position: [0, 0, 4.6], fov: 40, near: 0.1, far: 100 }}
         gl={{
           antialias: profile.tier !== "mobile",
           alpha: false,
@@ -354,7 +398,7 @@ export function SculptureCanvas() {
         onCreated={({ gl }) => {
           gl.setClearColor("#000000");
           gl.toneMapping = THREE.ACESFilmicToneMapping;
-          gl.toneMappingExposure = 1.05;
+          gl.toneMappingExposure = 1.12;
         }}
         style={{ touchAction: "none" }}
       >
@@ -366,24 +410,6 @@ export function SculptureCanvas() {
           <PostEffects profile={profile} />
         </Suspense>
       </Canvas>
-
-      <AnimatePresence>
-        {!started && (
-          <motion.button
-            type="button"
-            initial={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.5 }}
-            className="absolute inset-0 z-10 flex items-center justify-center bg-black/80 backdrop-blur-sm"
-            onClick={() => setStarted(true)}
-            aria-label="Touch to begin"
-          >
-            <span className="font-mono text-[11px] uppercase tracking-[0.45em] text-white/50 animate-pulse">
-              Touch to begin
-            </span>
-          </motion.button>
-        )}
-      </AnimatePresence>
     </div>
   );
 }
